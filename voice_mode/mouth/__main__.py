@@ -25,6 +25,8 @@ def main(argv=None) -> int:
     side = s.add_mutually_exclusive_group()
     side.add_argument("--pan", type=float, help="-1 left ear only .. 1 right ear only; $VOICEMODE_MOUTH_PAN")
     side.add_argument("--channel", choices=["left", "right", "both"], help="--pan -1 / 1 / none")
+    s.add_argument("--volume", type=float, metavar="GAIN",
+                   help="play this line quieter: 0 silent .. 1 full (the system volume is untouched)")
     s.add_argument("--log-dir", type=Path, help="write saying/said here, not the real heard log")
     s.add_argument("--wait", action="store_true", help="block until said; print it")
     s.add_argument("--hold", choices=["turn-end"],
@@ -96,7 +98,7 @@ def main(argv=None) -> int:
         pan = a.channel or a.pan
         try:
             r = say(text.strip(), voice=a.voice, speed=a.speed, backend=a.backend, device=a.device,
-                    pan=pan, log_dir=a.log_dir, wait=a.wait, priority=a.priority,
+                    pan=pan, volume=a.volume, log_dir=a.log_dir, wait=a.wait, priority=a.priority,
                     hold=a.hold, expires_s=a.expires, interest=a.interest)
         except (ValueError, TimeoutError) as e:
             print(str(e), file=sys.stderr)

@@ -311,6 +311,7 @@ def play_one(item: dict, d: Path, synth: Optional[Synth] = None, prefetched: boo
     started while the previous utterance played (logged on ``saying``).
     """
     text, speed = item["text"], item.get("speed")
+    volume = item.get("volume")  # a gain for this line only; None plays it as synthesised
     if synth is None:
         try:
             synth = Synth(item)
@@ -379,7 +380,7 @@ def play_one(item: dict, d: Path, synth: Optional[Synth] = None, prefetched: boo
                                  pan_ignored=getattr(out, "pan_ignored", None))
                     started = True
                 sub = block[i:i + step]
-                out.write(sub)
+                out.write(sub if volume is None else sub * volume)
                 written += len(sub)
         out.drain()
     except _Cut:
@@ -483,7 +484,8 @@ def _resume(d: Path, item: dict, rec: dict) -> None:
     try:
         say(rest, voice=item.get("voice"), speed=item.get("speed"),
             backend=item.get("backend_asked") or item.get("backend"), device=item.get("device"),
-            pan=item.get("pan"), log_dir=Path(item["log_dir"]) if item.get("log_dir") else None,
+            pan=item.get("pan"), volume=item.get("volume"),
+            log_dir=Path(item["log_dir"]) if item.get("log_dir") else None,
             d=d, spawn=False, hold="turn-end", expires_s=_hold.resume_s(),
             extra={"agent": item.get("agent"), "session": item.get("session"),
                    "resume_of": item["utt"]})

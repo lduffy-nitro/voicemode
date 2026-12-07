@@ -22,6 +22,7 @@ channel, Cora 20:07 Thu 2026-09-24.
 - ``hold="turn-end"`` waits for the end of his turn; ``expires_s`` drops a
   line that lost its moment (hold.py: stacked openers).
 - ``pan`` puts it in one ear: -1 left, 1 right (``--channel left|right``).
+- ``volume`` plays a line quieter (a gain, 0 .. 1) without touching the system volume.
 - Backends are pluggable (``backends.py``): kokoro, clone, silence.
 
     python -m voice_mode.mouth say --device airpods --voice pip "Hello."
@@ -98,9 +99,18 @@ def pan_value(pan) -> Optional[float]:
     return float(pan)
 
 
+def volume_value(volume) -> Optional[float]:
+    """A gain as given (0 silent .. 1 as synthesised); None is 1, left untouched."""
+    if volume is None:
+        return None
+    if not 0.0 <= float(volume) <= 1.0:
+        raise ValueError("mouth: volume is 0 (silent) .. 1 (full)")
+    return float(volume)
+
+
 def say(text: str, *, voice: Optional[str] = None, speed: Optional[float] = None,
         backend: Optional[str] = None, device: Optional[str] = None,
-        pan=None, log_dir: Optional[Path] = None, wait: bool = False, timeout: float = 300.0,
+        pan=None, volume: Optional[float] = None, log_dir: Optional[Path] = None, wait: bool = False, timeout: float = 300.0,
         priority: Optional[str] = None, d: Optional[Path] = None, spawn: bool = True,
         extra: Optional[dict] = None, hold: Optional[str] = None,
         expires_s: Optional[float] = None, interest: Optional[str] = None) -> dict:
@@ -137,6 +147,7 @@ def say(text: str, *, voice: Optional[str] = None, speed: Optional[float] = None
         "backend": backend or os.environ.get("VOICEMODE_MOUTH_BACKEND") or "auto",
         "device": device,
         "pan": pan_value(pan),
+        "volume": volume_value(volume),
         "requested_t": now,
         "requested_ts": datetime.fromtimestamp(now).astimezone().isoformat(timespec="milliseconds"),
         "agent": heard.caller_agent(),

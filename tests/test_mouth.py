@@ -402,6 +402,29 @@ def test_no_pan_is_mono_as_before(box, fake_device, tone):
     assert "pan" not in next(r for r in lines(box.logs) if r["kind"] == "saying")
 
 
+# -- quieter: --volume, a gain on one line (the system volume is untouched) ----
+
+def test_volume_scales_what_reaches_the_device(box, fake_device, tone):
+    say("hi", device="MacBook Pro Speakers", volume=0.25)
+    run_player(box.d).join(5)
+    s = fake_device.streams[-1]
+    assert s.channels == 1 and s.peak[0] == pytest.approx(0.125, abs=1e-3)
+
+
+def test_no_volume_plays_as_synthesised(box, fake_device, tone):
+    say("hi", device="MacBook Pro Speakers")
+    run_player(box.d).join(5)
+    assert fake_device.streams[-1].peak[0] == pytest.approx(0.5, abs=1e-3)
+
+
+def test_volume_is_a_gain_from_0_to_1():
+    from voice_mode.mouth import volume_value
+    assert (volume_value(None), volume_value(0), volume_value("0.5"), volume_value(1)) == (None, 0.0, 0.5, 1.0)
+    for bad in (-0.1, 1.5):
+        with pytest.raises(ValueError):
+            volume_value(bad)
+
+
 def test_channel_names_and_the_env_default(monkeypatch):
     from voice_mode.mouth import pan_value
     assert (pan_value("left"), pan_value("right"), pan_value("both")) == (-1.0, 1.0, None)
