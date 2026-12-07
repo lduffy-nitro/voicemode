@@ -20,6 +20,11 @@ final class VoiceMode {
     let python: String
     let session: String
     let voice: String
+    /// Playback speed for our speech (Kokoro's `speed`; 1 = normal). Applies to lines queued from now on.
+    var speed: Double = 1.0
+    /// Gain for our speech only (0 … 1; 1 = as synthesised). The Mac's own volume is untouched.
+    /// Applies to lines queued from now on.
+    var gain: Double = 1.0
     private let env: [String: String]
 
     private var ears: Process?
@@ -40,6 +45,8 @@ final class VoiceMode {
         self.session = session
         let file = VoiceMode.readEnvFile()
         self.voice = file["VOICEMODE_VOICES"]?.split(separator: ",").first.map(String.init) ?? "af_sky"
+        self.defaultSpeed = file["VOICEMODE_TTS_SPEED"].flatMap(Double.init)
+            ?? ProcessInfo.processInfo.environment["VOICEMODE_TTS_SPEED"].flatMap(Double.init)
 
         var e = ProcessInfo.processInfo.environment
         if let path { e["PATH"] = path }
@@ -55,6 +62,9 @@ final class VoiceMode {
         for (k, v) in file where k.hasPrefix("VOICEMODE_") && e[k] == nil { e[k] = v }
         self.env = e
     }
+
+    /// VOICEMODE_TTS_SPEED, if set — the starting speed before the user picks one in the panel.
+    let defaultSpeed: Double?
 
     var speaking: Bool { !speakingUtts.isEmpty }
 
@@ -94,9 +104,12 @@ final class VoiceMode {
     // MARK: mouth
 
     func say(_ text: String) {
-        let env = self.env, python = self.python, voice = self.voice
+        let env = self.env, python = self.python, voice = self.voice, speed = self.speed, gain = self.gain
         mouthQueue.async { [weak self] in
-            let (ok, out, err) = VoiceMode.exec(python, ["-m", "voice_mode.mouth", "say", "--voice", voice, text], env: env)
+            var args = ["-m", "voice_mode.mouth", "say", "--voice", voice]
+            if speed != 1.0 { args += ["--speed", String(format: "%.2f", speed)] }
+            if gain < 1.0 { args += ["--volume", String(format: "%.3f", max(gain, 0))] }
+            let (ok, out, err) = VoiceMode.exec(python, args + [text], env: env)
             guard ok else {
                 let why = err.split(separator: "\n").last.map(String.init) ?? "unknown error"
                 DispatchQueue.main.async { self?.onLog?("mouth say failed: \(why)") }

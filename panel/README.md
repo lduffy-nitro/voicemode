@@ -16,14 +16,32 @@ instead of blocking it, can see the screen, and can act.
   main session appended to its transcript since.
 - **Acting:** full Claude Code tools. A permission picker in the header (Ask / Accept edits /
   Auto / Bypass); prompts show in the panel and can be answered by voice ("yes" / "no").
+- **Subagents:** while a subagent the panel started is running, a strip above the input shows its
+  type and task, and the header status reads "1 agent running". The line goes when it finishes.
 - **Screen:** the eye toggle attaches a screenshot to every message; "look at this",
   "on my screen" etc. attach one automatically; the agent can also call `screenshot`.
 - **Hand-off:** `send_to_main_session` queues to `~/.voice-panel/inbox/<session>.jsonl`;
   `bin/voice-inbox-hook` (PostToolUse / Stop / UserPromptSubmit) delivers it.
+- **Merge back:** the merge button in the header (also offered when you close the panel) has
+  the panel write a short hand-off note and queues it as `kind: "merge"`. The hook gives it to
+  the main session as background context, not a task, and never ends a turn early just for it.
+  The note includes the panel's session ID and transcript path, so the main session can read the
+  rest if it needs to. Closing straight after a merge, with nothing said since, skips the offer.
+- **Resume:** the panel's fork is remembered per main session (`~/.voice-panel/forks/<session>.json`),
+  so reopening `/voice` continues the same panel conversation, including what the main session did
+  while it was closed. `/voice fresh` starts a new fork.
 - **Echo:** `listen` never mutes, so speech heard while `mouth` is speaking (and 0.8 s after)
   is dropped. Headphones avoid the problem entirely.
 
-Hotkeys: ⌃⌥Space mic · ⌃⌥M minimise to the header bar · ⌃⌥V show/hide · ⌃⌥, stop reading · ⌃⌥. stop + interrupt.
+Hotkeys: ⌃⌥Space mic · ⌃⌥M minimise to the header bar · ⌃⌥V show/hide · ⌃⌥, stop reading · ⌃⌥. stop + interrupt · ⌃⌥[ / ⌃⌥] slower / faster.
+
+**Reading speed:** the gauge menu in the header sets how fast replies are read aloud (0.75× to 2×,
+like YouTube). It is remembered between sessions and starts from `VOICEMODE_TTS_SPEED` if set.
+A change applies to the next line read, not one already playing.
+
+**Voice volume:** the speaker menu in the header turns the panel's voice down (100% to 10%) without
+touching the Mac's volume. It is remembered between sessions and applies to the next line read.
+It needs a mouth player started from this version: `say --volume` is ignored by an older one.
 
 ## Setup
 

@@ -1,13 +1,17 @@
 #!/bin/bash
 # Open the floating voice panel for a Claude Code session.
-#   voice-panel [session-id]        (defaults to the newest session in $PWD)
+#   voice-panel [session-id] [fresh]   (defaults to the newest session in $PWD)
+#   Reopening resumes the panel's earlier conversation for that session; "fresh" starts a new one.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/build/VoicePanel.app"
 [ -d "$APP" ] || { echo "VoicePanel.app not built — run $ROOT/build.sh"; exit 1; }
 
 SESSION="${1:-}"
+FRESH=0
 case "$SESSION" in *'$'*|*'{'*) SESSION="";; esac   # unsubstituted placeholder
+case "${2:-}" in fresh|new|--fresh) FRESH=1;; esac
+case "$SESSION" in fresh|new|--fresh) SESSION=""; FRESH=1;; esac
 CWD="$PWD"
 PROJ="$HOME/.claude/projects/$(printf '%s' "$CWD" | sed 's#[^A-Za-z0-9]#-#g')"
 
@@ -45,5 +49,5 @@ curl -s -m 2 -o /dev/null http://127.0.0.1:8880/v1/audio/voices || echo "warning
 open -n "$APP" --args \
   --session "$SESSION" --transcript "$TRANSCRIPT" --cwd "$CWD" \
   --node "$(command -v node)" --brain "$ROOT/brain/brain.mjs" \
-  --claude "$(command -v claude)" --path "$PATH" --voicemode-python "$VM_PY"
+  --claude "$(command -v claude)" --path "$PATH" --voicemode-python "$VM_PY" --fresh "$FRESH"
 echo "Voice panel opened for session ${SESSION:0:8} ($(basename "$CWD")). ⌃⌥Space mic · ⌃⌥M minimise · ⌃⌥V show/hide · ⌃⌥, stop reading · ⌃⌥. stop+interrupt."

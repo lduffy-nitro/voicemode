@@ -5,14 +5,20 @@
 //                   {type:"permission", id, allow:bool}
 //                   {type:"interrupt"}
 //                   {type:"mode", mode}           default | acceptEdits | auto | bypassPermissions
+//                   {type:"merge"}                write a hand-off note and queue it for the main session
 //   brain -> panel: {type:"ready"}  then {type:"forked", sessionId} on first turn
 //                   {type:"say", text}            assistant text to speak + show
 //                   {type:"tool", name, summary}  tool activity (shown, not spoken)
+//                   {type:"agents", agents:[{id, name, description}]}  subagents running now (the whole set, each time it changes)
 //                   {type:"permission_request", id, tool, summary}
 //                   {type:"turn_end"}
+//                   {type:"merged", ok, error?}   the merge note was queued (or why not)
 //                   {type:"log", text} / {type:"error", message}
 //
-// Args: --session <main session id> --transcript <path> --cwd <dir> [--claude <path>]
+// Args: --session <main session id> --transcript <path> --cwd <dir> [--claude <path>] [--fresh 1]
+//
+// The panel's fork is remembered per main session (~/.voice-panel/forks/<main>.json), so reopening
+// /voice resumes the same panel conversation instead of forking again. --fresh starts a new fork.
 
 import { query, tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
@@ -39,8 +45,10 @@ if (!MAIN_SESSION || !TRANSCRIPT) {
 const HOME_DIR = path.join(os.homedir(), ".voice-panel");
 const INBOX = path.join(HOME_DIR, "inbox", `${MAIN_SESSION}.jsonl`);
 const SHOTS = path.join(HOME_DIR, "shots");
+const STATE = path.join(HOME_DIR, "forks", `${MAIN_SESSION}.json`);
 fs.mkdirSync(path.dirname(INBOX), { recursive: true });
 fs.mkdirSync(SHOTS, { recursive: true });
+fs.mkdirSync(path.dirname(STATE), { recursive: true });
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -51,6 +59,39 @@ function emit(obj) {
 // main session appended since, and hand the panel agent a compact digest.
 let transcriptOffset = 0;
 try { transcriptOffset = fs.statSync(TRANSCRIPT).size; } catch {}
+
+// ---------- the panel's own fork, kept across reopenings ----------
+let forkId = null;          // set once the SDK reports the session
+let resumeFrom = null;      // an earlier fork of this main session to continue
+
+function forkTranscriptPath(id) {
+  const sameDir = path.join(path.dirname(TRANSCRIPT), `${id}.jsonl`);
+  if (fs.existsSync(sameDir)) return sameDir;
+  const root = path.join(os.homedir(), ".claude", "projects");
+  try {
+    for (const d of fs.readdirSync(root)) {
+      const f = path.join(root, d, `${id}.jsonl`);
+      if (fs.existsSync(f)) return f;
+    }
+  } catch {}
+  return null;
+}
+
+function saveState() {
+  if (!forkId) return;
+  try { fs.writeFileSync(STATE, JSON.stringify({ forkId, transcriptOffset, savedAt: new Date().toISOString() })); } catch {}
+}
+
+if (args.fresh !== "1") {
+  try {
+    const st = JSON.parse(fs.readFileSync(STATE, "utf8"));
+    if (st.forkId && forkTranscriptPath(st.forkId)) {
+      resumeFrom = st.forkId;
+      // Pick up whatever the main session did while the panel was closed.
+      if (Number.isFinite(st.transcriptOffset) && st.transcriptOffset <= transcriptOffset) transcriptOffset = st.transcriptOffset;
+    }
+  } catch {}
+}
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -152,6 +193,7 @@ let permSeq = 0;
 const pendingPerms = new Map();
 
 function summarizeInput(name, input) {
+  if ((name === "Agent" || name === "Task") && input.description) return `${input.subagent_type || "agent"}: ${input.description}`;
   if (input.command) return String(input.command).slice(0, 200);
   if (input.file_path) return String(input.file_path);
   if (input.url) return String(input.url);
@@ -189,6 +231,88 @@ async function* userMessages() {
 
 let q; // the Query, for interrupt()
 
+// ---------- running subagents ----------
+// The panel only shows that they're running. The SDK's task events drive the set; the end of a
+// turn and the background-task level signal mop up any agent whose ending we missed.
+const agents = new Map(); // task_id -> { name, description, background }
+const TASK_EVENTS = ["task_started", "task_updated", "task_notification", "background_tasks_changed"];
+
+function emitAgents() {
+  emit({ type: "agents", agents: [...agents].map(([id, a]) => ({ id, name: a.name, description: a.description })) });
+}
+
+function onTaskEvent(m) {
+  let changed = false;
+  if (m.subtype === "task_started") {
+    const isAgent = m.task_type ? m.task_type === "local_agent" : !!m.subagent_type;
+    if (isAgent && !m.ambient && !m.skip_transcript) {
+      agents.set(m.task_id, { name: m.subagent_type || "agent", description: m.description || "", background: !!m.is_backgrounded });
+      changed = true;
+    }
+  } else if (m.subtype === "task_updated") {
+    const a = agents.get(m.task_id);
+    if (a && typeof m.patch?.is_backgrounded === "boolean") a.background = m.patch.is_backgrounded;
+    if (a && ["completed", "failed", "killed"].includes(m.patch?.status)) changed = agents.delete(m.task_id);
+  } else if (m.subtype === "task_notification") {
+    changed = agents.delete(m.task_id);
+  } else if (m.subtype === "background_tasks_changed") {
+    const live = new Set((m.tasks || []).map((t) => t.task_id));
+    for (const [id, a] of agents) if (a.background && !live.has(id)) { agents.delete(id); changed = true; }
+  }
+  if (changed) emitAgents();
+}
+
+// A foreground agent can't outlive the turn that started it.
+function dropForegroundAgents() {
+  let changed = false;
+  for (const [id, a] of agents) if (!a.background) { agents.delete(id); changed = true; }
+  if (changed) emitAgents();
+}
+
+// ---------- merging back into the main session ----------
+// A merge is one extra turn: the agent writes a hand-off note, which goes to the main session's
+// inbox as background context (kind "merge") instead of being spoken.
+let turnRunning = false;   // a user turn has been sent and its result hasn't come back
+let mergePending = false;  // merge asked for while a turn was running
+let mergeTurn = false;     // the turn now running is the merge
+let mergeText = [];
+let held = [];             // user messages that arrived during a merge
+
+function startMerge() {
+  mergePending = false;
+  mergeTurn = true;
+  mergeText = [];
+  turnRunning = true;
+  push({ type: "user", message: { role: "user", content: [{ type: "text", text: MERGE_PROMPT }] }, parent_tool_use_id: null });
+}
+const MERGE_PROMPT = `<merge_request>
+The user is merging this voice-panel conversation back into their main Claude Code session, which has NOT seen it. Write a hand-off note for the main session covering only what happened here since the fork (or since your last hand-off note, if you wrote one):
+- what the user asked for and why
+- decisions and conclusions
+- changes made (files edited, commands run) and their state
+- findings worth knowing
+- open questions and next steps the user wants
+Terse markdown, under 250 words, facts only. Do not call any tools. Reply with only the note: it is not read aloud and goes straight to the main session.
+</merge_request>`;
+
+function releaseHeld() {
+  if (!held.length) return;
+  turnRunning = true;
+  for (const msg of held.splice(0)) push(msg);
+}
+
+function finishMerge(ok, why) {
+  mergeTurn = false;
+  const note = mergeText.join("\n\n").trim();
+  mergeText = [];
+  queueMicrotask(releaseHeld);
+  if (!ok || !note) return emit({ type: "merged", ok: false, error: why || "The hand-off note came back empty." });
+  const where = forkTranscriptPath(forkId);
+  const message = `${note}\n\n(Voice panel session ${forkId}${where ? `; full transcript: ${where}` : ""})`;
+  fs.appendFileSync(INBOX, JSON.stringify({ ts: new Date().toISOString(), kind: "merge", message }) + "\n");
+  emit({ type: "merged", ok: true, busy: mainSessionBusy() });
+}
+
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", async (line) => {
   let m;
@@ -209,6 +333,11 @@ rl.on("line", async (line) => {
     }
   } else if (m.type === "interrupt") {
     try { await q?.interrupt(); } catch {}
+  } else if (m.type === "merge") {
+    if (!forkId) { emit({ type: "merged", ok: false, error: "Nothing to merge yet: this panel hasn't talked to Claude." }); return; }
+    if (mergeTurn || mergePending) return;
+    if (turnRunning) mergePending = true;   // let the current task finish first
+    else startMerge();
   } else if (m.type === "user") {
     const content = [];
     const digest = mainSessionDigest();
@@ -221,7 +350,9 @@ rl.on("line", async (line) => {
       }
     }
     content.push({ type: "text", text: m.text });
-    push({ type: "user", message: { role: "user", content }, parent_tool_use_id: null });
+    const msg = { type: "user", message: { role: "user", content }, parent_tool_use_id: null };
+    if (mergeTurn || mergePending) held.push(msg);   // keep it out of the hand-off turn
+    else { turnRunning = true; push(msg); }
   }
 });
 rl.on("close", () => process.exit(0));
@@ -239,8 +370,9 @@ How to behave:
 `;
 
 const options = {
-  resume: MAIN_SESSION,
-  forkSession: true,
+  // Continue this main session's earlier panel fork if there is one, else fork the main session.
+  resume: resumeFrom || MAIN_SESSION,
+  forkSession: !resumeFrom,
   cwd: CWD,
   settingSources: ["user", "project", "local"],
   systemPrompt: { type: "preset", preset: "claude_code", append: SYSTEM_APPEND },
@@ -260,15 +392,25 @@ emit({ type: "ready" }); // the session itself initialises on the first message
 try {
   for await (const msg of q) {
     if (msg.type === "system" && msg.subtype === "init") {
-      emit({ type: "forked", sessionId: msg.session_id });
+      const first = !forkId;
+      forkId = msg.session_id;
+      if (first) { emit({ type: "forked", sessionId: forkId, resumed: !!resumeFrom }); saveState(); }
     } else if (msg.type === "assistant" && msg.parent_tool_use_id == null) {
       for (const b of msg.message.content) {
-        if (b.type === "text" && b.text.trim()) emit({ type: "say", text: b.text.trim() });
+        if (b.type === "text" && mergeTurn) { if (b.text.trim()) mergeText.push(b.text.trim()); }
+        else if (b.type === "text" && b.text.trim()) emit({ type: "say", text: b.text.trim() });
         else if (b.type === "tool_use") emit({ type: "tool", name: b.name.replace(/^mcp__panel__/, ""), summary: summarizeInput(b.name, b.input || {}) });
       }
+    } else if (msg.type === "system" && TASK_EVENTS.includes(msg.subtype)) {
+      onTaskEvent(msg);
     } else if (msg.type === "result") {
-      if (msg.subtype !== "success") emit({ type: "error", message: `turn ended: ${msg.subtype}` });
+      turnRunning = false;
+      dropForegroundAgents();
+      if (mergeTurn) finishMerge(msg.subtype === "success", `turn ended: ${msg.subtype}`);
+      else if (msg.subtype !== "success") emit({ type: "error", message: `turn ended: ${msg.subtype}` });
+      saveState();
       emit({ type: "turn_end" });
+      if (mergePending) startMerge();
     }
   }
 } catch (e) {

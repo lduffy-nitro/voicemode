@@ -235,8 +235,9 @@ enum RichText {
             if depth > 0, let m = text.range(of: #"^[\t ]*(\S+)[\t ]+"#, options: .regularExpression) {
                 // NSTextList puts its marker into the text ("\t•\t", "\t1.\t"): swap it for Markdown.
                 let marker = text[m].trimmingCharacters(in: .whitespaces)
-                let ordered = marker.range(of: #"^\d+[.)]$"#, options: .regularExpression) != nil
-                prefix = String(repeating: "  ", count: depth - 1) + (ordered ? "\(marker.dropLast()). " : "- ")
+                let number = marker.trimmingCharacters(in: CharacterSet(charactersIn: ".)"))
+                let ordered = Int(number) != nil
+                prefix = String(repeating: "  ", count: depth - 1) + (ordered ? "\(number). " : "- ")
                 skip = text.utf16.distance(from: text.utf16.startIndex, to: m.upperBound.samePosition(in: text.utf16)!)
             } else if let m = text.range(of: #"^([\t ]*)[•◦▪‣⁃·][\t ]+"#, options: .regularExpression) {
                 // Plain-text bullets ("• item") pasted from somewhere without list structure.

@@ -18,6 +18,7 @@ final class Brain {
                     "--cwd", config.cwd,
                     "--mode", mode]
         if let claude = config.claude { args += ["--claude", claude] }
+        if config.fresh { args += ["--fresh", "1"] }
         process.arguments = args
         process.currentDirectoryURL = URL(fileURLWithPath: config.cwd)
         var env = ProcessInfo.processInfo.environment

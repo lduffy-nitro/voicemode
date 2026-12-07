@@ -154,7 +154,7 @@ NEW_CMD="$(cat <<EOF
 description: Open the floating voice panel (forked from this session)
 allowed-tools: Bash($PANEL/bin/voice-panel:*)
 ---
-!\`$PANEL/bin/voice-panel \${CLAUDE_SESSION_ID}\`
+!\`$PANEL/bin/voice-panel \${CLAUDE_SESSION_ID} \$ARGUMENTS\`
 
 Reply with one short line relaying the launcher output above. Do not do anything else.
 EOF

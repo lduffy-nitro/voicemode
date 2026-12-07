@@ -19,6 +19,28 @@ final class FloatingPanel: NSPanel {
         guard closeButtonClicked else { return }
         super.close()
     }
+
+    /// ⌘X / ⌘C / ⌘V / ⌘A / ⌘Z, handled by the panel itself rather than left to the hidden Edit menu.
+    /// The panel is non-activating: copy a link in the browser, click back here, and the panel has
+    /// the keyboard while the browser is still the active app, so our menu can't be relied on.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) { return true }
+        guard event.type == .keyDown else { return false }
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let action: Selector
+        switch (mods, event.charactersIgnoringModifiers?.lowercased()) {
+        case ([.command], "x"): action = #selector(NSText.cut(_:))
+        case ([.command], "c"): action = #selector(NSText.copy(_:))
+        case ([.command], "v"): action = #selector(NSText.paste(_:))
+        case ([.command], "a"): action = #selector(NSText.selectAll(_:))
+        case ([.command], "z"): action = Selector(("undo:"))
+        case ([.command, .shift], "z"): action = Selector(("redo:"))
+        default: return false
+        }
+        let handled = firstResponder?.tryToPerform(action, with: self) ?? false
+        PanelLog.write("key equivalent \(action) handled: \(handled) (app active: \(NSApp.isActive))")
+        return handled
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -62,6 +84,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let closeButton = panel.standardWindowButton(.closeButton) {
             closeButton.target = self
             closeButton.action = #selector(closeButtonClicked)
+            let tip = TipTrackingView(text: "Close the panel. Offers to merge back first if there's anything new")
+            tip.frame = closeButton.bounds
+            tip.autoresizingMask = [.width, .height]
+            closeButton.addSubview(tip)
         }
         panel.setFrameAutosaveName("VoicePanel")
         if !panel.setFrameUsingName("VoicePanel"), let screen = NSScreen.main {
@@ -81,13 +107,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in DispatchQueue.main.async { self?.fitCompact() } }
             .store(in: &subscriptions)
 
-        // ⌃⌥Space: mic on/off · ⌃⌥V: show/hide · ⌃⌥,: stop reading · ⌃⌥.: stop + interrupt
+        // ⌃⌥Space: mic on/off · ⌃⌥V: show/hide · ⌃⌥,: stop reading · ⌃⌥.: stop + interrupt · ⌃⌥[ ⌃⌥]: slower / faster
         let mods = controlKey | optionKey
         let a = HotKeys.register(id: 1, keyCode: kVK_Space, modifiers: mods) { [weak self] in self?.model.toggleMic() }
         HotKeys.register(id: 2, keyCode: kVK_ANSI_V, modifiers: mods) { [weak self] in self?.toggleVisible() }
         HotKeys.register(id: 3, keyCode: kVK_ANSI_Period, modifiers: mods) { [weak self] in self?.model.hush() }
         HotKeys.register(id: 4, keyCode: kVK_ANSI_Comma, modifiers: mods) { [weak self] in self?.model.stopReading() }
         HotKeys.register(id: 5, keyCode: kVK_ANSI_M, modifiers: mods) { [weak self] in self?.model.compact.toggle() }
+        HotKeys.register(id: 6, keyCode: kVK_ANSI_RightBracket, modifiers: mods) { [weak self] in self?.model.nudgeSpeed(faster: true) }
+        HotKeys.register(id: 7, keyCode: kVK_ANSI_LeftBracket, modifiers: mods) { [weak self] in self?.model.nudgeSpeed(faster: false) }
         if !a { model.add(.system, "Hotkeys are taken (another panel open?). Use the buttons here.") }
 
         // `voice-panel` sends SIGUSR1 to bring an already-open panel back.
@@ -106,6 +134,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func closeButtonClicked() {
+        guard panel.attachedSheet == nil else { return }
+        if model.merging {
+            model.add(.system, "Still merging. Close again once it's done.")
+            return
+        }
+        // Nothing to hand off: never talked to Claude, or already merged and nothing said since.
+        guard model.hasConversation, !model.mergedUpToDate else { return quit() }
+        let alert = NSAlert()
+        alert.messageText = "Merge back before closing?"
+        alert.informativeText = "Claude writes a short hand-off note and gives it to the main session, so what you did here isn't lost there. This panel's conversation is kept either way and resumes next time you open /voice."
+        alert.addButton(withTitle: "Merge & Close")
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: panel) { [weak self] resp in
+            guard let self else { return }
+            switch resp {
+            case .alertFirstButtonReturn:
+                if self.model.compact { self.model.compact = false }
+                self.model.mergeBack { ok in if ok { self.quit() } }   // on failure, stay open and say why
+            case .alertSecondButtonReturn:
+                self.quit()
+            default:
+                break
+            }
+        }
+    }
+
+    private func quit() {
         panel.closeButtonClicked = true
         panel.close()
         NSApp.terminate(nil)   // the close button is the only way out

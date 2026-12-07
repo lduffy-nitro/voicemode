@@ -90,24 +90,28 @@ private struct CompactHeightKey: PreferenceKey {
 struct PanelView: View {
     @ObservedObject var model: PanelModel
     @State private var expandedTools: Set<UUID> = []
+    @State private var inputHeight: CGFloat = 19
 
     private var statusColor: Color {
         if !model.ready { return .gray }
+        if model.merging { return Theme.amber }
         if model.speaking { return Theme.cyan }
         if model.hearing { return Theme.pink }
-        if model.thinking { return Theme.amber }
+        if model.thinking || !model.agents.isEmpty { return Theme.amber }
         return model.micOn ? Theme.mint : .gray
     }
 
     private var statusText: String {
         if !model.ready { return "starting…" }
+        if model.merging { return "merging back…" }
         if model.speaking { return "speaking" }
         if model.hearing { return "hearing you" }
+        if !model.agents.isEmpty { return model.agents.count == 1 ? "1 agent running" : "\(model.agents.count) agents running" }
         if model.thinking { return "thinking" }
         return model.micOn ? "listening" : "mic off"
     }
 
-    private var busy: Bool { model.ready && (model.speaking || model.hearing || model.thinking || model.micOn) }
+    private var busy: Bool { model.ready && (model.merging || model.speaking || model.hearing || model.thinking || model.micOn || !model.agents.isEmpty) }
 
     var body: some View {
         Group {
@@ -141,6 +145,7 @@ struct PanelView: View {
             header
             hairline
             transcript
+            if !model.agents.isEmpty { agentStrip }
             if !model.heardSoFar.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform").foregroundStyle(Theme.pink)
@@ -154,6 +159,33 @@ struct PanelView: View {
             inputRow
         }
         .frame(minWidth: 300, minHeight: 260)
+    }
+
+    // MARK: running agents
+
+    /// One line per subagent that's running: its type and what it was asked to do. No detail beyond that.
+    private var agentStrip: some View {
+        let shown = model.agents.prefix(3)
+        return VStack(alignment: .leading, spacing: 4) {
+            ForEach(shown) { a in
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(a.name).fontWeight(.semibold).foregroundStyle(Theme.amber).lineLimit(1).fixedSize()
+                    Text(a.description).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+            }
+            if model.agents.count > shown.count {
+                Text("+\(model.agents.count - shown.count) more running").foregroundStyle(.tertiary)
+            }
+        }
+        .font(.system(size: 10))
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Theme.amber.opacity(0.25)))
+        .padding(.horizontal, 8).padding(.bottom, 4)
+        .tip("Subagents Claude has started. Each line goes when that agent finishes")
     }
 
     // MARK: header
@@ -173,16 +205,21 @@ struct PanelView: View {
                 }
             }
             Spacer(minLength: 4)
+            volumeMenu
+            speedMenu
             modeMenu
             HStack(spacing: 1) {
-                iconButton(model.autoScreen ? "eye.fill" : "eye", help: "Attach a screenshot to every message",
+                iconButton(model.autoScreen ? "eye.fill" : "eye", help: model.autoScreen ? "Screenshots on: every message includes your screen. Click to turn off" : "Attach a screenshot of your screen to every message",
                            active: model.autoScreen) { model.autoScreen.toggle() }
-                iconButton(model.micOn ? "mic.fill" : "mic.slash", help: "Mic on/off (⌃⌥Space)",
+                iconButton(model.micOn ? "mic.fill" : "mic.slash", help: model.micOn ? "Mic is on. Click to stop listening (⌃⌥Space)" : "Mic is off. Click to listen (⌃⌥Space)",
                            active: model.micOn) { model.toggleMic() }
                 iconButton("speaker.slash.fill", help: "Stop reading aloud — Claude keeps working (⌃⌥,)", active: false) { model.stopReading() }
                     .disabled(!model.speaking)
                 iconButton("stop.fill", help: "Stop reading and interrupt the current task (⌃⌥.)", active: false) { model.hush() }
                     .disabled(!(model.speaking || model.thinking))
+                iconButton("arrow.triangle.merge", help: model.merging ? "Merging back…" : "Merge back: hand a summary of this conversation to the main session",
+                           active: model.merging) { model.mergeBack() }
+                    .disabled(!model.ready || !model.hasConversation || model.merging)
                 iconButton(model.compact ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
                            help: model.compact ? "Show the conversation (⌃⌥M)" : "Minimise to this bar (⌃⌥M)",
                            active: false) { model.compact.toggle() }
@@ -193,6 +230,50 @@ struct PanelView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(WindowDragArea())   // drag the panel by its header; text elsewhere stays selectable
+    }
+
+    private var speedMenu: some View {
+        Menu {
+            Picker("Reading speed", selection: $model.speed) {
+                ForEach(SpeechSpeed.choices, id: \.self) { v in
+                    Text(SpeechSpeed.label(v)).tag(v)
+                }
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Text("Applies to the next thing read aloud (⌃⌥[ / ⌃⌥])")
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "gauge.with.dots.needle.33percent")
+                Text(SpeechSpeed.short(model.speed)).font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundStyle(model.speed == 1.0 ? Color.secondary : Theme.cyan)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .tip("Reading speed: \(SpeechSpeed.label(model.speed)). Click to change (⌃⌥[ / ⌃⌥])")
+    }
+
+    private var volumeMenu: some View {
+        Menu {
+            Picker("Voice volume", selection: $model.volume) {
+                ForEach(SpeechVolume.choices, id: \.self) { v in
+                    Text(SpeechVolume.label(v)).tag(v)
+                }
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Text("Only the panel's voice. Your Mac's volume stays as it is")
+            Text("Applies to the next thing read aloud")
+        } label: {
+            Image(systemName: SpeechVolume.icon(model.volume))
+                .foregroundStyle(model.volume == 1.0 ? Color.secondary : Theme.cyan)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .tip("Voice volume: \(SpeechVolume.label(model.volume)). Turns down the panel's voice only, not your Mac. Click to change")
     }
 
     private var modeMenu: some View {
@@ -215,7 +296,7 @@ struct PanelView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("Permission mode: \(model.permissionMode.detail)")
+        .tip("Permissions: \(model.permissionMode.label). \(model.permissionMode.detail). Click to change")
     }
 
     // MARK: transcript
@@ -235,9 +316,24 @@ struct PanelView: View {
                 .padding(12)
             }
             .scrollContentBackground(.hidden)
-            .onChange(of: model.entries.count) {
-                withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
+            // Keep the view pinned to the bottom when the content re-lays out (the lazy stack
+            // re-measures rows when the window loses focus, which used to jump it up the history).
+            .defaultScrollAnchor(.bottom)
+            .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+            // Keyed on the last entry, not the count: the count stops changing once the
+            // transcript hits its 300-entry cap, so new answers stopped scrolling into view.
+            .onChange(of: model.entries.last?.id) { scrollToBottom(proxy) }
+        }
+    }
+
+    /// Scroll once the new row is laid out, then again a moment later: a lazy stack only measures
+    /// rows as they come on screen, so the first scroll can land short of a long answer.
+    private func scrollToBottom(_ proxy: ScrollViewProxy) {
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            proxy.scrollTo("bottom", anchor: .bottom)
         }
     }
 
@@ -294,7 +390,7 @@ struct PanelView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(open ? "Hide tool calls" : "Show all tool calls")
+            .tip(open ? "Hide tool calls" : "Show all tool calls")
             if open {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(run) { e in
@@ -319,14 +415,14 @@ struct PanelView: View {
         case .you:
             HStack {
                 Spacer(minLength: 40)
-                Text(e.text).font(.system(size: 12)).foregroundStyle(.white)
+                Text(RichText.display(e.text)).font(.system(size: 12)).foregroundStyle(.white).tint(.white)
                     .padding(.horizontal, 10).padding(.vertical, 7)
                     .background(Theme.accent.opacity(0.85), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .textSelection(.enabled)
                     .contextMenu { copyMenu(e.text) }
             }
         case .claude:
-            Text(e.text).font(.system(size: 12)).lineSpacing(2)
+            Text(RichText.display(e.text)).font(.system(size: 12)).lineSpacing(2)
                 .padding(.horizontal, 10).padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -397,18 +493,19 @@ struct PanelView: View {
     }
 
     private var inputRow: some View {
-        let hasText = !model.draft.trimmingCharacters(in: .whitespaces).isEmpty
-        return HStack(spacing: 6) {
-            TextField("Type, or just talk…", text: $model.draft)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .onSubmit { model.submitDraft() }
+        let hasText = !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(alignment: .bottom, spacing: 6) {
+            RichInput(markdown: $model.draft, height: $inputHeight,
+                      placeholder: "Type, or just talk…") { model.submitDraft() }
+                .frame(height: inputHeight)
+                .padding(.bottom, 1)
             Button { model.submitDraft() } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 17))
                     .foregroundStyle(hasText ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.secondary.opacity(0.4)))
             }
             .buttonStyle(.plain)
             .disabled(!hasText)
+            .tip("Send (Return). Shift-Return for a new line, ⌘B / ⌘I for bold / italic")
         }
         .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 6)
         .background(Theme.well, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -425,6 +522,6 @@ struct PanelView: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help(help)
+        .tip(help)
     }
 }

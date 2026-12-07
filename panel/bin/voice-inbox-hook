@@ -8,9 +8,18 @@ SID="$(jq -r '.session_id // empty' <<<"$INPUT")"
 EVENT="$(jq -r '.hook_event_name // empty' <<<"$INPUT")"
 F="$INBOX_DIR/$SID.jsonl"
 [ -n "$SID" ] && [ -s "$F" ] || exit 0
+# Merged panel conversations (kind "merge") are background context, not tasks: never end-of-turn
+# block for them alone, or the main session would start a turn just to acknowledge a summary.
+if [ "$EVENT" = Stop ] && ! jq -se 'any(.[]; (.kind // "task") != "merge")' "$F" >/dev/null 2>&1; then exit 0; fi
 TAKE="$F.$$"
 mv "$F" "$TAKE" 2>/dev/null || exit 0
-MSG="$(jq -rs '"The user, via their voice panel, asks this session to:\n" + (map("- " + .message) | join("\n"))' "$TAKE")"
+MSG="$(jq -rs '
+  (map(select((.kind // "task") != "merge")) | select(length > 0)
+    | "The user, via their voice panel, asks this session to:\n" + (map("- " + .message) | join("\n"))),
+  (map(select(.kind == "merge")) | select(length > 0)
+    | "\nThe user merged their voice panel conversation back into this session. The panel was a fork of this session that ran alongside it; here is its hand-off note. Treat it as background context you now share, not as a request: do not act on it unless the user asks.\n\n"
+      + (map(.message) | join("\n\n---\n\n")))
+' "$TAKE")"
 rm -f "$TAKE"
 case "$EVENT" in
   Stop)             jq -n --arg r "$MSG" '{decision:"block", reason:$r}' ;;
