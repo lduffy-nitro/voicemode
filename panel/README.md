@@ -30,8 +30,12 @@ instead of blocking it, can see the screen, and can act.
 - **Resume:** the panel's fork is remembered per main session (`~/.voice-panel/forks/<session>.json`),
   so reopening `/voice` continues the same panel conversation, including what the main session did
   while it was closed. `/voice fresh` starts a new fork.
-- **Echo:** `listen` never mutes, so speech heard while `mouth` is speaking (and 0.8 s after)
+- **Echo:** `listen` never mutes, so the mic hears the panel speaking. When a heard turn runs on from
+  the panel's speech (or the listening chime) into yours, it is cut where the panel stopped, using the
+  stream times on each partial; a turn of only the panel's own voice
   is dropped. Headphones avoid the problem entirely.
+- **Listening chime:** VoiceMode's converse chime (800 → 1000 Hz) plays when the mic comes on and
+  when Claude has finished its turn and said it all aloud. `VOICEMODE_AUDIO_FEEDBACK=false` turns it off.
 
 Hotkeys: ⌃⌥Space mic · ⌃⌥M minimise to the header bar · ⌃⌥V show/hide · ⌃⌥, stop reading · ⌃⌥. stop + interrupt · ⌃⌥[ / ⌃⌥] slower / faster.
 

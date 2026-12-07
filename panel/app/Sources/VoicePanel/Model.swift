@@ -102,7 +102,7 @@ final class PanelModel: ObservableObject {
     @Published var micOn = false
     @Published var hearing = false
     @Published var speaking = false
-    @Published var thinking = false
+    @Published var thinking = false { didSet { if !thinking { chimeIfYourTurn() } } }
     @Published var heardSoFar = ""   // live partial transcript of what you're saying
     @Published var autoScreen = false
     @Published var pending: PermissionAsk?
@@ -114,6 +114,8 @@ final class PanelModel: ObservableObject {
     @Published var merging = false          // writing a hand-off note for the main session
     @Published private(set) var hasConversation = false  // the brain has a session worth merging
     private var mergeDone: ((Bool) -> Void)?
+    /// Claude owes you a reply (or asked you something); chime once it's done talking.
+    private var chimeDue = false
     /// Nothing has been said to Claude since the last successful merge, so closing has nothing to hand off.
     private(set) var mergedUpToDate = false
     private var saidDuringMerge = false   // sent while a merge was running: it runs after the note, so isn't in it
@@ -184,6 +186,7 @@ final class PanelModel: ObservableObject {
             self?.submit(text)
         }
         voice.onSpeakingChanged = { [weak self] on in self?.speaking = on }
+        voice.onOwnSpeechDone = { [weak self] in self?.chimeIfYourTurn() }
         voice.onEarsStopped = { [weak self] why in
             self?.micOn = false
             self?.add(.system, "Mic stopped: \(why)")
@@ -247,6 +250,7 @@ final class PanelModel: ObservableObject {
             let ask = PermissionAsk(id: e["id"] as? String ?? "", tool: e["tool"] as? String ?? "tool",
                                     summary: e["summary"] as? String ?? "")
             pending = ask
+            chimeDue = true
             speak("Okay to run \(ask.tool.replacingOccurrences(of: "mcp__panel__", with: ""))? Say yes or no.")
         case "mode":
             add(.system, "Permissions: \(PermissionMode(rawValue: e["mode"] as? String ?? "")?.label ?? "?")")
@@ -273,7 +277,12 @@ final class PanelModel: ObservableObject {
                         self.micOn = false
                         return
                     }
-                    do { try self.voice.startEars(); self.micOn = true } catch {
+                    do {
+                        let wasOn = self.voice.earsOn
+                        try self.voice.startEars()
+                        self.micOn = true
+                        if !wasOn { self.voice.chimeListening() }
+                    } catch {
                         self.add(.system, "Mic error: \(error.localizedDescription)")
                         self.micOn = false
                     }
@@ -308,11 +317,13 @@ final class PanelModel: ObservableObject {
             answer(ask, allow: false)
         }
         add(.you, text)
+        chimeDue = false   // you've spoken; don't chime for cutting Claude off
         stopReading()
         let wantsScreen = autoScreen || text.range(
             of: #"\b(screen|look at (this|that)|see (this|that)|what'?s this|on my display)\b"#,
             options: [.regularExpression, .caseInsensitive]) != nil
         thinking = true
+        chimeDue = true
         mergedUpToDate = false
         if merging { saidDuringMerge = true }
         brain.send(["type": "user", "text": text, "screenshot": wantsScreen])
@@ -360,6 +371,14 @@ final class PanelModel: ObservableObject {
     }
 
     // MARK: - output
+
+    /// The listening chime `converse` plays before each mic open, played here when Claude has
+    /// finished its turn (or is waiting on a permission answer) and said everything aloud.
+    private func chimeIfYourTurn() {
+        guard chimeDue, micOn, !voice.ownSpeechPending, !thinking || pending != nil else { return }
+        chimeDue = false
+        voice.chimeListening()
+    }
 
     private func speak(_ text: String) {
         let spoken = VoiceMode.speakable(text)

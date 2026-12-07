@@ -16,6 +16,8 @@ final class VoiceMode {
     var onSpeakingChanged: ((Bool) -> Void)?
     var onEarsStopped: ((String) -> Void)?
     var onLog: ((String) -> Void)?
+    /// Everything we asked to say has been said (or cut, or failed).
+    var onOwnSpeechDone: (() -> Void)?
 
     let python: String
     let session: String
@@ -32,8 +34,16 @@ final class VoiceMode {
     private let mouthQueue = DispatchQueue(label: "voicepanel.mouth")
     private var ourUtts = Set<String>()        // queued by us and not yet said
     private var speakingUtts = Set<String>()   // anyone's, between saying and said
-    private var quietUntil = Date.distantPast
-    private var turnContaminated = false
+    /// When our last sound (speech or chime) ended, plus a little for the speaker/room tail.
+    /// Mic audio before this is our own voice coming back.
+    private var echoUntil = Date.distantPast
+    /// Partials of the turn in progress, kept so a turn that runs on from our speech into
+    /// yours can be cut where we stopped instead of being dropped whole.
+    private var turnPartials: [(t0: Double, t1: Double, text: String, echo: Bool)] = []
+    /// Wall clock minus listen's stream clock (its t0/t1), estimated as the smallest gap seen
+    /// between a line's timestamp and its t1. Reset when the ears restart.
+    private var streamOffset: Double?
+    private var saysInFlight = 0               // `mouth say` calls not yet back with an utt id
 
     private var followTimer: Timer?
     private var logPath = ""
@@ -68,6 +78,26 @@ final class VoiceMode {
 
     var speaking: Bool { !speakingUtts.isEmpty }
 
+    /// Speech of ours that is queued, being synthesised or playing.
+    var ownSpeechPending: Bool { saysInFlight > 0 || !ourUtts.isEmpty }
+
+    private func checkOwnSpeechDone() {
+        if !ownSpeechPending { onOwnSpeechDone?() }
+    }
+
+    // MARK: chime
+
+    /// Play VoiceMode's listening chime (as `converse` does before opening the mic), unless
+    /// VOICEMODE_AUDIO_FEEDBACK is off. The open mic hears it, so drop what's heard meanwhile.
+    func chimeListening() {
+        let feedback = (env["VOICEMODE_AUDIO_FEEDBACK"] ?? "true").lowercased()
+        guard ["true", "1", "yes", "on"].contains(feedback) else { return }
+        let lead = env["VOICEMODE_CHIME_LEADING_SILENCE"].flatMap(Double.init) ?? 0.1
+        let trail = env["VOICEMODE_CHIME_TRAILING_SILENCE"].flatMap(Double.init) ?? 0.2
+        guard let length = Chime.playListening(leadingSilence: lead, trailingSilence: trail) else { return }
+        echoUntil = max(echoUntil, Date().addingTimeInterval(length))
+    }
+
     // MARK: ears
 
     var earsOn: Bool { ears?.isRunning == true }
@@ -93,6 +123,8 @@ final class VoiceMode {
         }
         try p.run()
         ears = p
+        streamOffset = nil
+        turnPartials.removeAll()
         startFollowing()
     }
 
@@ -105,6 +137,7 @@ final class VoiceMode {
 
     func say(_ text: String) {
         let env = self.env, python = self.python, voice = self.voice, speed = self.speed, gain = self.gain
+        saysInFlight += 1
         mouthQueue.async { [weak self] in
             var args = ["-m", "voice_mode.mouth", "say", "--voice", voice]
             if speed != 1.0 { args += ["--speed", String(format: "%.2f", speed)] }
@@ -112,11 +145,20 @@ final class VoiceMode {
             let (ok, out, err) = VoiceMode.exec(python, args + [text], env: env)
             guard ok else {
                 let why = err.split(separator: "\n").last.map(String.init) ?? "unknown error"
-                DispatchQueue.main.async { self?.onLog?("mouth say failed: \(why)") }
+                DispatchQueue.main.async {
+                    self?.saysInFlight -= 1
+                    self?.onLog?("mouth say failed: \(why)")
+                    self?.checkOwnSpeechDone()
+                }
                 return
             }
             let utt = out.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? ""
-            DispatchQueue.main.async { if !utt.isEmpty { self?.ourUtts.insert(utt) } }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.saysInFlight -= 1
+                if !utt.isEmpty { self.ourUtts.insert(utt) }
+                self.checkOwnSpeechDone()
+            }
         }
     }
 
@@ -124,6 +166,7 @@ final class VoiceMode {
     func stopSpeaking() {
         let utts = ourUtts
         ourUtts.removeAll()
+        checkOwnSpeechDone()
         let env = self.env, python = self.python
         mouthQueue.async {
             for u in utts { _ = VoiceMode.run(python, ["-m", "voice_mode.mouth", "retract", u], env: env) }
@@ -181,24 +224,57 @@ final class VoiceMode {
             if speakingUtts.count == 1 { onSpeakingChanged?(true) }
         case "said":
             if let u = rec["utt"] as? String { speakingUtts.remove(u); ourUtts.remove(u) }
-            quietUntil = Date().addingTimeInterval(0.8)
+            echoUntil = max(echoUntil, VoiceMode.wallTime(rec) ?? Date())
             if speakingUtts.isEmpty { onSpeakingChanged?(false) }
+            checkOwnSpeechDone()
         case "partial", "turn":
             // Only what our own ears heard (mic, this session).
             guard rec["source"] as? String == "mic", rec["session"] as? String == session else { return }
-            if speaking || Date() < quietUntil { turnContaminated = true }
             let text = (rec["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let t0 = rec["t0"] as? Double, t1 = rec["t1"] as? Double
+            if let t1, let wall = VoiceMode.wallTime(rec) {
+                let gap = wall.timeIntervalSince1970 - t1
+                streamOffset = min(streamOffset ?? gap, gap)
+            }
             if kind == "partial" {
-                if !turnContaminated, !text.isEmpty { onPartial?(text) }
+                let echo = speaking || t0 == nil || t1 == nil || isEcho(t0: t0!, t1: t1!)
+                turnPartials.append((t0 ?? 0, t1 ?? 0, text, echo))
+                if !echo, !text.isEmpty, !VoiceMode.isNoise(text) { onPartial?(text) }
             } else {
-                let drop = turnContaminated
-                turnContaminated = false
-                if drop { onLog?("(ignored speech heard while talking)"); onPartial?(""); return }
-                if !VoiceMode.isNoise(text) { onTurn?(text) } else { onPartial?("") }
+                let parts = turnPartials
+                turnPartials.removeAll()
+                // Judge again now: `said` may have landed after a partial arrived.
+                let kept = speaking ? [] : parts.filter { !$0.echo || !isEcho(t0: $0.t0, t1: $0.t1) }
+                if kept.count == parts.count, !speaking {
+                    if !VoiceMode.isNoise(text) { onTurn?(text) } else { onPartial?("") }
+                    return
+                }
+                let yours = kept.map(\.text).filter { !VoiceMode.isNoise($0) }.joined(separator: " ")
+                if yours.isEmpty { onLog?("(ignored speech heard while talking)"); onPartial?(""); return }
+                onLog?("(cut our own voice from the start of what was heard)")
+                onTurn?(yours)
             }
         default:
             break
         }
+    }
+
+    /// Whether mic audio from stream time t0…t1 is mostly our own voice: it started before
+    /// our last sound ended, unless it runs well past that end (you started talking with no gap).
+    private func isEcho(t0: Double, t1: Double) -> Bool {
+        guard let off = streamOffset else { return Date() < echoUntil }
+        let end = echoUntil.timeIntervalSince1970 - off   // our last sound's end, in stream time
+        return t0 < end - 0.1 && t1 < end + 1.5
+    }
+
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    static func wallTime(_ rec: [String: Any]) -> Date? {
+        (rec["ts"] as? String).flatMap { isoFormatter.date(from: $0) }
     }
 
     // MARK: helpers
